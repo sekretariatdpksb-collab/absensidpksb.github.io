@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Presensi Online Pegawai DPK SB</title>
+    <style>
+        * { box-sizing: border-box; font-family: Arial, sans-serif; margin: 0; padding: 0; }
+        body { padding: 15px; background: #eef2f3; color: #333; display: flex; flex-direction: column; align-items: center; }
+        .container { width: 100%; max-width: 450px; background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+        h2 { text-align: center; margin-bottom: 5px; color: #2c3e50; }
+        #clock { text-align: center; font-size: 24px; font-weight: bold; margin-bottom: 20px; color: #3498db; }
+        .form-group { margin-bottom: 15px; }
+        label { display: block; font-weight: bold; margin-bottom: 6px; font-size: 14px; }
+        select, input { width: 100%; padding: 12px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; background: #fafafa; }
+        input[readonly] { background: #eee; }
+        
+        /* Kamera & Preview */
+        .camera-box { width: 100%; display: flex; flex-direction: column; align-items: center; margin-top: 10px; }
+        video, canvas { width: 100%; max-width: 320px; height: 240px; border-radius: 8px; background: #000; margin-bottom: 8px; object-fit: cover; }
+        
+        /* Grid Tombol Utama */
+        .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 15px; }
+        button { padding: 14px; border: none; border-radius: 8px; font-weight: bold; font-size: 14px; cursor: pointer; color: white; display: flex; align-items: center; justify-content: center; gap: 5px; }
+        .btn-cam { background: #e67e22; width: 100%; max-width: 320px; margin-bottom: 10px;}
+        .btn-in { background: #2ecc71; }
+        .btn-out { background: #3498db; }
+        .btn-sakit { background: #9b59b6; }
+        .btn-izin { background: #f1c40f; color: #333; }
+        
+        .status-gps { font-size: 11px; text-align: center; color: #7f8c8d; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h2>⏱️ Presensi Mobile</h2>
+        <div id="clock">00:00:00</div>
+
+        <div class="form-group">
+            <label>Nama Pegawai</label>
+            <select id="selectPegawai" onchange="pilihNama()">
+                <option value="">-- Pilih Nama Anda --</option>
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label>ID Pegawai / Jabatan</label>
+            <input type="text" id="infoPegawai" readonly placeholder="Otomatis terisi...">
+        </div>
+
+        <div class="camera-box">
+            <label>Foto Selfie Absen</label>
+            <video id="video" autoplay playsinline></video>
+            <button class="btn-cam" onclick="ambilFoto()">📸 Buka/Ambil Foto</button>
+            <canvas id="canvas" style="display:none;"></canvas>
+            <img id="photoPreview" style="display:none; width: 100%; max-width: 320px; border-radius:8px; margin-top:5px;" />
+        </div>
+
+        <div class="btn-grid">
+            <button class="btn-in" onclick="prosesAbsen('Check-In')">📥 Check-In</button>
+            <button class="btn-out" onclick="prosesAbsen('Check-Out')">📤 Check-Out</button>
+            <button class="btn-sakit" onclick="prosesAbsen('Sakit')">🤒 Sakit</button>
+            <button class="btn-izin" onclick="prosesAbsen('Izin')">📝 Izin</button>
+        </div>
+
+        <div class="status-gps" id="statusGps">Mendeteksi lokasi GPS...</div>
+    </div>
+
+    <script>
+        let pegawaiList = JSON.parse(localStorage.getItem('pegawaiList')) || [];
+        let pengaturan = JSON.parse(localStorage.getItem('pengaturanAbsen')) || { jamMasuk: "07:00", jamPulang: "14:30", lokasiKantor: "-6.2000,106.8166", radiusMaks: "100" };
+        
+        let koordinatUser = { lat: 0, lng: 0 };
+        let fotoTerambil = false;
+        let streamLokal = null;
+
+        // Jalankan Jam Real-time
+        setInterval(() => {
+            const t = new Date();
+            document.getElementById('clock').innerText = t.toLocaleTimeString('id-ID');
+        }, 1000);
+
+        // Populate Dropdown Pegawai
+        const dropdown = document.getElementById('selectPegawai');
+        pegawaiList.forEach(p => {
+            let opt = document.createElement('option');
+            opt.value = p.id;
+            opt.innerText = p.nama;
+            dropdown.appendChild(opt);
+        });
+
+        function pilihNama() {
+            const id = dropdown.value;
+            const pegawai = pegawaiList.find(p => p.id === id);
+            if(pegawai) {
+                document.getElementById('infoPegawai').value = `${pegawai.id} - ${pegawai.jabatan}`;
+                bukaKamera();
+            } else {
+                document.getElementById('infoPegawai').value = '';
+            }
+        }
+
+        // Ambil Lokasi GPS
+        if (navigator.geolocation) {
+            navigator.geolocation.watchPosition(pos => {
+                koordinatUser.lat = pos.coords.latitude;
+                koordinatUser.lng = pos.coords.longitude;
+                document.getElementById('statusGps').innerText = `GPS Terkunci: ${koordinatUser.lat.toFixed(4)}, ${koordinatUser.lng.toFixed(4)}`;
+            }, err => {
+                document.getElementById('statusGps').innerText = "⚠️ Gagal mendapatkan GPS. Aktifkan lokasi HP Anda.";
+            }, { enableHighAccuracy: true });
+        }
+
+        // Fungsi Akses Kamera
+        async function bukaKamera() {
+            const video = document.getElementById('video');
+            try {
+                if(streamLokal) { streamLokal.getTracks().forEach(track => track.stop()); }
+                streamLokal = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+                video.style.display = "block";
+                document.getElementById('photoPreview').style.display = "none";
+                video.srcObject = streamLokal;
+            } catch (err) {
+                alert("Kamera tidak dapat diakses atau diizinkan.");
+            }
+        }
+
+        function ambilFoto() {
+            const video = document.getElementById('video');
+            const canvas = document.getElementById('canvas');
+            const preview = document.getElementById('photoPreview');
+            
+            if(!streamLokal) return alert("Buka kamera atau pilih nama terlebih dahulu!");
+
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            preview.src = canvas.toDataURL('image/jpeg');
+            preview.style.display = "block";
+            video.style.display = "none";
+            fotoTerambil = true;
+        }
+
+        // Rumus Haversine menghitung Jarak Radius (Meter)
+        function hitungJarak(lat1, lon1, lat2, lon2) {
+            const R = 6371e3; // radius bumi dalam meter
+            const phi1 = lat1 * Math.PI/180;
+            const phi2 = lat2 * Math.PI/180;
+            const deltaPhi = (lat2-lat1) * Math.PI/180;
+            const deltaLambda = (lon2-lon1) * Math.PI/180;
+
+            const a = Math.sin(deltaPhi/2) * Math.sin(deltaPhi/2) +
+                      Math.cos(phi1) * Math.cos(phi2) *
+                      Math.sin(deltaLambda/2) * Math.sin(deltaLambda/2);
+            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+            return R * c; 
+        }
+
+        function prosesAbsen(tipePresensi) {
+            const id = dropdown.value;
+            const pegawai = pegawaiList.find(p => p.id === id);
+            
+            if(!pegawai) return alert("Silakan pilih nama Anda terlebih dahulu!");
+            if(!fotoTerambil && (tipePresensi !== 'Sakit' && tipePresensi !== 'Izin')) {
+                return alert("Anda wajib mengambil foto selfie untuk Check-In/Out!");
+            }
+            if(koordinatUser.lat === 0) return alert("Sistem belum mendeteksi lokasi GPS Anda. Tunggu sebentar.");
+
+            const hariIni = new Date().toISOString().slice(0, 10);
+            let logAbsensi = JSON.parse(localStorage.getItem('logAbsensi')) || [];
+            let statusPerangkat = JSON.parse(localStorage.getItem('statusPerangkat')) || {};
+
+            // 1. Validasi Keamanan Perangkat (1 Perangkat = 1 Pegawai per Hari)
+            if(statusPerangkat.tanggal === hariIni && statusPerangkat.idPegawai !== pegawai.id) {
+                return alert(`⚠️ Perangkat ini sudah digunakan oleh pegawai lain untuk presensi hari ini.`);
+            }
+
+            // 2. Validasi Kuota Absen Per Orang (1x Check-In, 1x Check-Out per hari)
+            const sudahIn = logAbsensi.some(l => l.id === pegawai.id && l.tanggal === hariIni && l.keterangan === 'Check-In');
+            const sudahOut = logAbsensi.some(l => l.id === pegawai.id && l.tanggal === hariIni && l.keterangan === 'Check-Out');
+
+            if(tipePresensi === 'Check-In' && sudahIn) return alert("Anda sudah melakukan Check-In hari ini!");
+            if(tipePresensi === 'Check-Out' && sudahOut) return alert("Anda sudah melakukan Check-Out hari ini!");
+
+            // 3. Validasi Geofencing Jarak Radius Lokasi
+            const kKantor = pengaturan.lokasiKantor.split(',');
+            const jarakMeter = hitungJarak(koordinatUser.lat, koordinatUser.lng, parseFloat(kKantor[0]), parseFloat(kKantor[1]));
+            
+            let catatanPeringatan = "";
+            if (jarakMeter > parseFloat(pengaturan.radiusMaks)) {
+                alert(`⚠️ PERINGATAN: Anda berada di luar radius lokasi kantor! Jarak Anda: ${Math.round(jarakMeter)} meter.`);
+                catatanPeringatan += " [Luar Lokasi]";
+            }
+
+            // 4. Validasi Waktu (Terlambat atau Pulang Cepat)
+            const sekarang = new Date();
+            const jamMenitSekarang = sekarang.toTimeString().slice(0,5);
+
+            if (tipePresensi === 'Check-In' && jamMenitSekarang > pengaturan.jamMasuk) {
+                alert(`⏰ PERINGATAN: Anda Terlambat absen masuk! (Batas: ${pengaturan.jamMasuk})`);
+                catatanPeringatan += " [Terlambat]";
+            }
+            if (tipePresensi === 'Check-Out' && jamMenitSekarang < pengaturan.jamPulang) {
+                alert(`⏰ PERINGATAN: Anda Pulang Lebih Awal! (Jadwal: ${pengaturan.jamPulang})`);
+                catatanPeringatan += " [Pulang Cepat]";
+            }
+
+            // Simpan Log Absensi ke Storage
+            const dataLog = {
+                nama: pegawai.nama,
+                id: pegawai.id,
+                jabatan: pegawai.jabatan,
+                keterangan: tipePresensi + catatanPeringatan,
+                lokasi: `${koordinatUser.lat.toFixed(6)},${koordinatUser.lng.toFixed(6)}`,
+                waktu: sekarang.toLocaleString('id-ID'),
+                tanggal: hariIni
+            };
+
+            logAbsensi.push(dataLog);
+            localStorage.setItem('logAbsensi', JSON.stringify(logAbsensi));
+
+            // Kunci perangkat untuk pegawai ini di hari tersebut
+            localStorage.setItem('statusPerangkat', JSON.stringify({ tanggal: hariIni, idPegawai: pegawai.id }));
+
+            alert(`✅ Presensi ${tipePresensi} Berhasil Disimpan!`);
+            
+            // Reset Keadaan Halaman
+            fotoTerambil = false;
+            bukaKamera();
+        }
+    </script>
+</body>
+</html>
